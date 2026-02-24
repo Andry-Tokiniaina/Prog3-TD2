@@ -1,12 +1,160 @@
 import org.postgresql.util.PSQLException;
 
 import java.sql.*;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
 public class DataRetriever {
+
+    StockValue getStockValueAt(Instant t, Integer ingredientIdentifier){
+        DBConnection dbConnection = new DBConnection();
+        StockValue stockValue = new StockValue();
+        String query = """
+                select unit,
+                       sum(
+                        case
+                            when type = 'IN' then quantity
+                            when type = 'OUT' then -quantity
+                        end
+                ) as actual_quantity, id_ingredient
+                from stock_movement
+                where creation_datetime <= ? and id_ingredient = ?
+                group by id_ingredient, unit
+              """;
+        try (Connection conn = dbConnection.getConnection()){
+            PreparedStatement preparedStatement = conn.prepareStatement(query);
+            preparedStatement.setTimestamp(1, Timestamp.from(t));
+            preparedStatement.setInt(2, ingredientIdentifier);
+            ResultSet resultSet = preparedStatement.executeQuery();
+            if(resultSet.next()){
+                stockValue.setQuantity(resultSet.getDouble("actual_quantity"));
+                stockValue.setUnit(Unit.valueOf(resultSet.getString("unit")));
+            }
+            return  stockValue;
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    Double getDishCost(Integer idDish){
+        DBConnection dbConnection = new DBConnection();
+        double dishCost = 0.0;
+        String query = """
+                select sum(
+                    i.price * di.required_quantity
+                ) as dish_cost
+                from ingredient i
+                inner join dish_ingredient di on i.id = di.id_ingredient
+                where id_dish = ?
+                group by id_dish
+                """;
+        try(Connection conn = dbConnection.getConnection()){
+            PreparedStatement preparedStatement = conn.prepareStatement(query);
+            preparedStatement.setInt(1, idDish);
+            ResultSet resultSet = preparedStatement.executeQuery();
+            if(resultSet.next()){
+                dishCost = resultSet.getDouble("dish_cost");
+            }
+            return  dishCost;
+        }catch (SQLException e){
+            throw new RuntimeException(e);
+        }
+    }
+
+    Double getGrossMargin(Integer idDish){
+        DBConnection dbConnection = new DBConnection();
+        double grossMargin = 0.0;
+
+        String query = """
+        select 
+            d.selling_price - (
+                select sum(i.price * di.required_quantity)
+                from dish_ingredient di
+                join ingredient i on i.id = di.id_ingredient
+                where di.id_dish = d.id
+            ) as gross_margin
+        from dish d
+        where d.id = ?
+    """;
+
+        try(Connection conn = dbConnection.getConnection()){
+            PreparedStatement preparedStatement = conn.prepareStatement(query);
+            preparedStatement.setInt(1, idDish);
+            ResultSet resultSet = preparedStatement.executeQuery();
+
+            if(resultSet.next()){
+                grossMargin = resultSet.getDouble("gross_margin");
+            }
+
+            return grossMargin;
+        }catch (SQLException e){
+            throw new RuntimeException(e);
+        }
+    }
+
+    List<StockByPeriod> getStockByPeriod(Periodicity periodicity, Instant intervalleMin,  Instant intervalleMax ){
+        DBConnection dbConnection = new DBConnection();
+        String periodTrunc;
+        if (periodicity == Periodicity.MONTH) {
+            periodTrunc = "month";
+        } else if (periodicity == Periodicity.WEEK) {
+            periodTrunc = "week";
+        } else {
+            periodTrunc = "day";
+        }
+        /*String query = """
+                select id_ingredient,
+                    DATE_TRUNC(?, creation_datetime) as period,
+                    (select
+                         sum(
+                            case
+                                when type = 'OUT' then -quantity
+                            else quantity
+                            end
+                         ) as quantity
+                        from stock_movement
+                        where creation_datetime <= period and id_ingredient = id_ingredient
+                     )
+                    from stock_movement
+                    where creation_datetime between ? and ?
+                    group by id_ingredient, period
+                    order by id_ingredient, period;
+                """;*/
+        String query = "WITH periods AS (" +
+                "  SELECT id_ingredient, " +
+                "         DATE_TRUNC('" + periodTrunc + "', creation_datetime) AS period " +
+                "  FROM stock_movement " +
+                "  WHERE creation_datetime BETWEEN ? AND ? " +
+                ") " +
+                "SELECT p.id_ingredient, p.period, " +
+                "       (SELECT SUM(CASE WHEN type = 'OUT' THEN -quantity ELSE quantity END) " +
+                "        FROM stock_movement sm " +
+                "        WHERE sm.id_ingredient = p.id_ingredient " +
+                "          AND DATE_TRUNC('" + periodTrunc + "', sm.creation_datetime) <= p.period) AS cumul_quantity " +
+                "FROM periods p " +
+                "ORDER BY p.id_ingredient, p.period;";
+        List<StockByPeriod> stockByPeriods = new ArrayList<>();
+        try (Connection conn = dbConnection.getConnection()){
+            PreparedStatement preparedStatement = conn.prepareStatement(query);
+            preparedStatement.setTimestamp(1, Timestamp.from(intervalleMin));
+            preparedStatement.setTimestamp(2, Timestamp.from(intervalleMax));
+            ResultSet resultSet = preparedStatement.executeQuery();
+            while(resultSet.next()){
+                StockByPeriod stockByPeriod = new StockByPeriod();
+                stockByPeriod.setPeriod(resultSet.getTimestamp("period").toInstant());
+                stockByPeriod.setQuantity(resultSet.getDouble("cumul_quantity"));
+                stockByPeriod.setIngredientId(resultSet.getInt("id_ingredient"));
+                stockByPeriods.add(stockByPeriod);
+            }
+            return stockByPeriods;
+        }catch (SQLException e){
+            throw new RuntimeException(e);
+        }
+    }
 
     Order findOrderByReference(String reference) {
         DBConnection dbConnection = new DBConnection();
@@ -37,8 +185,6 @@ public class DataRetriever {
                     ON CONFLICT (id) DO NOTHING
                     RETURNING id
                 """;
-
-        //TODO : bug on expected return ID when already exists
 
         try (Connection conn = new DBConnection().getConnection()) {
             conn.setAutoCommit(false);
